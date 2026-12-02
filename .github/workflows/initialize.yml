@@ -1,0 +1,94 @@
+name: Initialize own encrypted catalog
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_empty_catalog:
+        description: Replace only the inherited template catalog with your own empty encrypted catalog
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: file-hub-initialization
+  cancel-in-progress: false
+jobs:
+  initialize:
+    if: inputs.confirm_empty_catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: github-pages
+    steps:
+      - name: Check out unchanged application
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: true
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Install original importer dependency
+        run: python -m pip install --disable-pip-version-check cryptography==50.0.2
+      - name: Initialize and verify without exposing the PIN
+        env:
+          HUB_PIN: ${{ secrets.PIN }}
+        run: |
+          python - <<'PY'
+          import hashlib, importlib.util, json, os, secrets
+          from pathlib import Path
+          from cryptography.exceptions import InvalidTag
+          root = Path.cwd()
+          password = os.environ.get('HUB_PIN', '').encode('utf-8')
+          if not password:
+              raise SystemExit('PIN environment secret is missing; nothing changed.')
+          inherited = 'f12471ad773ddddd16faeda1614fcb23df5d3a1d7bfc3b1397fca827f9f33141'
+          if hashlib.sha256((root / 'manifest.json').read_bytes()).hexdigest() != inherited:
+              raise SystemExit('Catalog is no longer the inherited template; refusing to overwrite user data.')
+          expected = {
+              '9e2324909f7f943bd1e20460f7b5ae94.enc',
+              'c03fef0b2a436ee80108b76c598efa30.enc',
+              'c623eae48e13edc396e22d73eecbb858.enc',
+              'd6a0cb6f789de45b1825cd69ecc9e375.enc',
+          }
+          if {p.name for p in (root / 'files').iterdir()} != expected:
+              raise SystemExit('Files differ from the inherited template; refusing to delete user data.')
+          spec = importlib.util.spec_from_file_location('original_importer', root / 'add-file.py')
+          original = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(original)
+          encrypted = original.encrypt(b'[]', password)
+          if original.decrypt(encrypted, password) != b'[]':
+              raise SystemExit('Encryption self-check failed.')
+          try:
+              original.decrypt(encrypted, secrets.token_bytes(32))
+          except InvalidTag:
+              pass
+          else:
+              raise SystemExit('Authentication self-check failed.')
+          original.atomic_json(root / 'manifest.json', encrypted)
+          for name in sorted(expected):
+              (root / 'files' / name).unlink()
+          print('Original encryption verified; own catalog contains 0 files. No password output.')
+          PY
+          node <<'JS'
+          const fs = require('node:fs');
+          const {webcrypto} = require('node:crypto');
+          (async () => {
+            const item = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
+            const password = new TextEncoder().encode(process.env.HUB_PIN);
+            const base = await webcrypto.subtle.importKey('raw', password, 'PBKDF2', false, ['deriveKey']);
+            const key = await webcrypto.subtle.deriveKey({name:'PBKDF2', salt:Buffer.from(item.salt, 'base64'), iterations:600000, hash:'SHA-256'}, base, {name:'AES-GCM', length:256}, false, ['decrypt']);
+            const clear = await webcrypto.subtle.decrypt({name:'AES-GCM', iv:Buffer.from(item.iv, 'base64')}, key, Buffer.from(item.ciphertext, 'base64'));
+            const files = JSON.parse(new TextDecoder().decode(clear));
+            if (!Array.isArray(files) || files.length !== 0) throw new Error('Empty catalog assertion failed');
+            console.log('Browser-compatible WebCrypto decryption verified: 0 files.');
+          })().catch(() => { console.error('WebCrypto verification failed; nothing will be committed.'); process.exit(1); });
+          JS
+      - name: Commit only the new encrypted catalog and inherited-file removal
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -u -- manifest.json files/
+          git diff --cached --stat
+          git commit -m 'Initialize own empty encrypted file catalog'
+          git push origin HEAD:main
