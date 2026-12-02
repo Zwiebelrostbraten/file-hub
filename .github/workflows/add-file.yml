@@ -1,0 +1,81 @@
+name: Add encrypted file
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Filename shown in the hub
+        required: true
+      sha256:
+        description: SHA-256 of the plaintext file
+        required: true
+      blob:
+        description: Transport blob path on the incoming branch
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: file-hub-catalog
+  cancel-in-progress: false
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: github-pages
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: true
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --disable-pip-version-check cryptography==50.0.2
+      - name: Fetch transport blob
+        env:
+          BLOB: ${{ inputs.blob }}
+        run: |
+          case "$BLOB" in incoming/*.transport) ;; *) echo "invalid blob path"; exit 1;; esac
+          git fetch --depth=1 origin incoming
+          git show "origin/incoming:$BLOB" > "$RUNNER_TEMP/transport.json"
+      - name: Re-encrypt with PIN and verify (no plaintext in repo, no secret output)
+        env:
+          HUB_PIN: ${{ secrets.PIN }}
+          UPLOAD_KEY: ${{ secrets.UPLOAD_KEY }}
+          NAME: ${{ inputs.name }}
+          SHA: ${{ inputs.sha256 }}
+        run: |
+          python - <<'PY'
+          import hashlib, importlib.util, json, os, re, secrets
+          from pathlib import Path
+          root = Path.cwd()
+          spec = importlib.util.spec_from_file_location('hub', root / 'add-file.py')
+          hub = importlib.util.module_from_spec(spec); spec.loader.exec_module(hub)
+          pin, key = os.environ['HUB_PIN'].encode(), os.environ['UPLOAD_KEY'].encode()
+          name, sha = os.environ['NAME'], os.environ['SHA'].lower()
+          if not pin or not key: raise SystemExit('secret missing')
+          if '/' in name or '\\' in name or not name.strip(): raise SystemExit('invalid name')
+          data = hub.decrypt(json.loads(Path(os.environ['RUNNER_TEMP'], 'transport.json').read_text()), key)
+          if hashlib.sha256(data).hexdigest() != sha: raise SystemExit('checksum mismatch')
+          entries = hub.read_manifest(root, pin)
+          if any(e['name'] == name for e in entries): raise SystemExit('duplicate filename')
+          suffix = Path(name).suffix.lower()
+          kind = 'text' if suffix in hub.TEXT else 'image' if suffix in hub.IMAGES else 'file'
+          fn = secrets.token_hex(16) + '.enc'
+          (root / 'files').mkdir(exist_ok=True)
+          hub.atomic_json(root / 'files' / fn, hub.encrypt(data, pin))
+          entries.append({'name': name, 'file': fn, 'kind': kind})
+          hub.atomic_json(root / 'manifest.json', hub.encrypt(json.dumps(entries, ensure_ascii=False).encode(), pin))
+          # verify round trip
+          back = hub.decrypt(json.loads((root / 'files' / fn).read_text()), pin)
+          assert hashlib.sha256(back).hexdigest() == sha
+          assert hub.read_manifest(root, pin)[-1]['name'] == name
+          print(f'added {name} ({len(data)} bytes) as {fn}; catalog now {len(entries)} file(s); round trip verified')
+          PY
+      - name: Commit encrypted files and drop transport branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add manifest.json files
+          git commit -m "Add encrypted file"
+          git push origin HEAD:main
+          git push origin --delete incoming
